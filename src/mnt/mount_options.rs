@@ -4,6 +4,23 @@ use std::io::ErrorKind;
 
 use crate::SessionACL;
 
+/// macFUSE backend selector (macOS only, requires `--features=fskit`).
+///
+/// Pass `MountOption::Backend(Backend::Fskit)` to select the macFUSE 5.1+
+/// FSKit bridge.  The kext backend is the default and works on macOS 12+
+/// with macFUSE 4.x or 5.x.
+///
+/// The string form (`-o backend=kext` / `-o backend=fskit`) continues to work
+/// via `MountOption::CUSTOM`.
+#[derive(Debug, Eq, PartialEq, Hash, Clone, Copy)]
+#[cfg(target_os = "macos")]
+pub enum Backend {
+    /// Use the macFUSE kernel extension (kext) — default, works on macOS 12+.
+    Kext,
+    /// Use the macFUSE 5.1+ FSKit bridge — requires macOS 15.4+ and a code-signed binary.
+    Fskit,
+}
+
 /// Fuser session configuration, including mount options.
 #[derive(Debug, Clone, Default, Eq, PartialEq)]
 #[non_exhaustive]
@@ -70,6 +87,12 @@ pub enum MountOption {
     Async,
     /* libfuse library options, such as "direct_io", are not included since they are specific
     to libfuse, and not part of the kernel ABI */
+
+    /// Select the macFUSE backend (macOS only).
+    /// `Backend::Fskit` requires macFUSE ≥ 5.1 and macOS 15.4+.
+    /// On non-macOS targets this variant is absent; use `CUSTOM("backend=…")` instead.
+    #[cfg(target_os = "macos")]
+    Backend(Backend),
 }
 
 impl MountOption {
@@ -133,6 +156,8 @@ fn conflicts_with(option: &MountOption) -> Vec<MountOption> {
         | MountOption::DirSync
         | MountOption::AutoUnmount
         | MountOption::DefaultPermissions => vec![],
+        #[cfg(target_os = "macos")]
+        MountOption::Backend(_) => vec![],
         MountOption::Dev => vec![MountOption::NoDev],
         MountOption::NoDev => vec![MountOption::Dev],
         MountOption::Suid => vec![MountOption::NoSuid],
@@ -170,6 +195,11 @@ pub(crate) fn option_to_string(option: &MountOption) -> String {
         MountOption::DirSync => "dirsync".to_string(),
         MountOption::Sync => "sync".to_string(),
         MountOption::Async => "async".to_string(),
+        #[cfg(target_os = "macos")]
+        MountOption::Backend(b) => match b {
+            Backend::Kext => "backend=kext".to_string(),
+            Backend::Fskit => "backend=fskit".to_string(),
+        },
     }
 }
 
@@ -192,6 +222,8 @@ pub(crate) fn option_group(option: &MountOption) -> MountOptionGroup {
         MountOption::NoAtime => MountOptionGroup::KernelFlag,
         MountOption::DirSync => MountOptionGroup::KernelFlag,
         MountOption::Sync => MountOptionGroup::KernelFlag,
+        #[cfg(target_os = "macos")]
+        MountOption::Backend(_) => MountOptionGroup::KernelOption,
         MountOption::Async => MountOptionGroup::KernelFlag,
         MountOption::DefaultPermissions => MountOptionGroup::KernelOption,
     }
@@ -237,6 +269,7 @@ pub(crate) fn option_to_flag(option: &MountOption) -> io::Result<nix::mount::Mnt
         MountOption::NoAtime => Ok(nix::mount::MntFlags::MNT_NOATIME),
         MountOption::Async => Ok(nix::mount::MntFlags::empty()),
         MountOption::Sync => Ok(nix::mount::MntFlags::MNT_SYNCHRONOUS),
+        MountOption::Backend(_) => Ok(nix::mount::MntFlags::empty()), // backend is a libfuse option, not a kernel flag
         option => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("Invalid mount option for flag conversion: {option:?}"),

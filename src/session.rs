@@ -15,6 +15,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::thread::{self};
+#[cfg(fuser_mount_impl = "libfuse3-macos")]
+use libc;
 
 use log::debug;
 use log::error;
@@ -139,6 +141,11 @@ pub struct Session<FS: Filesystem> {
     /// The field is set to `Some` when the init message is received.
     pub(crate) proto_version: Option<Version>,
     pub(crate) config: Config,
+    /// FSKit backend session driver (libfuse3-macos path only).
+    /// When `Some`, the channel/filesystem fields above are dummies; all I/O
+    /// is handled by the FskitSession.
+    #[cfg(fuser_mount_impl = "libfuse3-macos")]
+    fskit: Option<crate::fskit::session::FskitSession>,
 }
 
 impl<FS: Filesystem> AsFd for Session<FS> {
@@ -160,6 +167,28 @@ impl<FS: Filesystem> Session<FS> {
 
         let mountpoint = mountpoint.as_ref();
         info!("Mounting {}", mountpoint.display());
+
+        // FSKit path: hand off entirely to FskitSession, which owns the Filesystem
+        // and drives the session loop via fuse_session_loop().
+        #[cfg(fuser_mount_impl = "libfuse3-macos")]
+        {
+            let fskit = crate::fskit::session::FskitSession::new(filesystem, mountpoint, options)?;
+            // Build dummy channel and mount so the rest of the struct compiles.
+            // These fields are never read on the libfuse3-macos path.
+            let dummy_fd = std::fs::File::open("/dev/null")
+                .map(|f| Arc::new(crate::dev_fuse::DevFuse(f)))?;
+            return Ok(Session {
+                filesystem: FilesystemHolder { fs: None },
+                ch: Channel::new(dummy_fd),
+                mount: UmountOnDrop { mount: Arc::new(Mutex::new(None)) },
+                allowed: options.acl,
+                session_owner: geteuid(),
+                proto_version: None,
+                config: options.clone(),
+                fskit: Some(fskit),
+            });
+        }
+
         // If AutoUnmount is requested, but not AllowRoot or AllowOther, return an error
         // because fusermount needs allow_root or allow_other to handle the auto_unmount option
         if options.mount_options.contains(&MountOption::AutoUnmount)
@@ -186,6 +215,8 @@ impl<FS: Filesystem> Session<FS> {
             session_owner: geteuid(),
             proto_version: None,
             config: options.clone(),
+            #[cfg(fuser_mount_impl = "libfuse3-macos")]
+            fskit: None,
         };
 
         session.handshake()?;
@@ -195,12 +226,23 @@ impl<FS: Filesystem> Session<FS> {
 
     /// Wrap an existing /dev/fuse file descriptor. This doesn't mount the
     /// filesystem anywhere; that must be done separately.
+    ///
+    /// **Not supported on the FSKit backend** (`--features=fskit`); returns
+    /// `io::ErrorKind::Unsupported` on that path.
     pub fn from_fd(
         filesystem: FS,
         fd: OwnedFd,
         acl: SessionACL,
         config: Config,
     ) -> io::Result<Self> {
+        #[cfg(fuser_mount_impl = "libfuse3-macos")]
+        {
+            let _ = (filesystem, fd, acl, config);
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "from_fd is not supported on the FSKit (libfuse3-macos) backend",
+            ));
+        }
         let ch = Channel::new(Arc::new(DevFuse(File::from(fd))));
         let mut session = Session {
             filesystem: FilesystemHolder {
@@ -214,6 +256,8 @@ impl<FS: Filesystem> Session<FS> {
             session_owner: geteuid(),
             proto_version: None,
             config,
+            #[cfg(fuser_mount_impl = "libfuse3-macos")]
+            fskit: None,
         };
 
         session.handshake()?;
@@ -224,6 +268,21 @@ impl<FS: Filesystem> Session<FS> {
     /// Run the session loop in a background thread. If the returned handle is dropped,
     /// the filesystem is unmounted and the given session ends.
     pub fn spawn(self) -> io::Result<BackgroundSession> {
+        #[cfg(fuser_mount_impl = "libfuse3-macos")]
+        if self.fskit.is_some() {
+            let sender = self.ch.sender();
+            let fskit_arc = self.fskit.as_ref().unwrap().session_arc();
+            let guard = thread::Builder::new()
+                .name("fuser-bg".to_string())
+                .spawn(move || self.run())?;
+            return Ok(BackgroundSession {
+                guard,
+                sender,
+                mount: None,
+                #[cfg(fuser_mount_impl = "libfuse3-macos")]
+                fskit_session: Some(fskit_arc),
+            });
+        }
         let sender = self.ch.sender();
         // Take the fuse_session, so that we can unmount it
         let mount = std::mem::take(&mut *self.mount.mount.lock());
@@ -234,6 +293,8 @@ impl<FS: Filesystem> Session<FS> {
             guard,
             sender,
             mount,
+            #[cfg(fuser_mount_impl = "libfuse3-macos")]
+            fskit_session: None,
         })
     }
 
@@ -244,6 +305,12 @@ impl<FS: Filesystem> Session<FS> {
     /// # Errors
     /// Returns any final error when the session comes to an end.
     pub fn run(self) -> io::Result<()> {
+        // FSKit path: delegate entirely to FskitSession::run().
+        #[cfg(fuser_mount_impl = "libfuse3-macos")]
+        if let Some(fskit) = self.fskit {
+            return fskit.run();
+        }
+
         let Session {
             filesystem,
             ch,
@@ -252,6 +319,8 @@ impl<FS: Filesystem> Session<FS> {
             session_owner,
             proto_version: _,
             config,
+            #[cfg(fuser_mount_impl = "libfuse3-macos")]
+            fskit: _,
         } = self;
 
         let n_threads = config.n_threads.unwrap_or(1);
@@ -479,18 +548,36 @@ impl<FS: Filesystem> Session<FS> {
 
     /// Unmount the filesystem
     pub fn unmount(&mut self) -> io::Result<()> {
+        #[cfg(fuser_mount_impl = "libfuse3-macos")]
+        if let Some(ref fskit) = self.fskit {
+            return fskit.umount();
+        }
         self.mount.umount()
     }
 
     /// Returns a thread-safe object that can be used to unmount the Filesystem
     pub fn unmount_callable(&mut self) -> SessionUnmounter {
+        #[cfg(fuser_mount_impl = "libfuse3-macos")]
+        if let Some(ref fskit) = self.fskit {
+            return SessionUnmounter {
+                mount: self.mount.mount.clone(),
+                #[cfg(fuser_mount_impl = "libfuse3-macos")]
+                fskit_session: Some(fskit.session_arc()),
+            };
+        }
         SessionUnmounter {
             mount: self.mount.mount.clone(),
+            #[cfg(fuser_mount_impl = "libfuse3-macos")]
+            fskit_session: None,
         }
     }
 
     /// Returns an object that can be used to send notifications to the kernel
     pub fn notifier(&self) -> Notifier {
+        #[cfg(fuser_mount_impl = "libfuse3-macos")]
+        if self.fskit.is_some() {
+            return Notifier::new_fskit_unsupported();
+        }
         Notifier::new(self.ch.sender())
     }
 }
@@ -499,11 +586,27 @@ impl<FS: Filesystem> Session<FS> {
 /// A thread-safe object that can be used to unmount a Filesystem
 pub struct SessionUnmounter {
     mount: Arc<Mutex<Option<Mount>>>,
+    /// FSKit path: arc to the fuse_session pointer; calling umount signals the loop.
+    #[cfg(fuser_mount_impl = "libfuse3-macos")]
+    fskit_session: Option<Arc<std::sync::Mutex<Option<*mut libc::c_void>>>>,
 }
+
+// SAFETY: fuse_session_t (*mut c_void) is safe to send to another thread.
+#[cfg(fuser_mount_impl = "libfuse3-macos")]
+unsafe impl Send for SessionUnmounter {}
+#[cfg(fuser_mount_impl = "libfuse3-macos")]
+unsafe impl Sync for SessionUnmounter {}
 
 impl SessionUnmounter {
     /// Unmount the filesystem
     pub fn unmount(&mut self) -> io::Result<()> {
+        #[cfg(fuser_mount_impl = "libfuse3-macos")]
+        if let Some(ref arc) = self.fskit_session {
+            if let Some(se) = arc.lock().unwrap().take() {
+                unsafe { crate::mnt::fuse3_macos::umount(se) };
+            }
+            return Ok(());
+        }
         if let Some(mount) = std::mem::take(&mut *self.mount.lock()) {
             mount.umount()?;
         }
@@ -564,11 +667,25 @@ pub struct BackgroundSession {
     sender: ChannelSender,
     /// Ensures the filesystem is unmounted when the session ends
     mount: Option<Mount>,
+    /// FSKit path: arc to the fuse_session pointer for unmounting.
+    #[cfg(fuser_mount_impl = "libfuse3-macos")]
+    fskit_session: Option<Arc<std::sync::Mutex<Option<*mut libc::c_void>>>>,
 }
+
+// SAFETY: fuse_session_t (*mut c_void) is safe to send/share across threads.
+#[cfg(fuser_mount_impl = "libfuse3-macos")]
+unsafe impl Send for BackgroundSession {}
 
 impl BackgroundSession {
     /// Unmount the filesystem and join the background thread.
     pub fn umount_and_join(mut self) -> io::Result<()> {
+        #[cfg(fuser_mount_impl = "libfuse3-macos")]
+        if let Some(ref arc) = self.fskit_session {
+            if let Some(se) = arc.lock().unwrap().take() {
+                unsafe { crate::mnt::fuse3_macos::umount(se) };
+            }
+            return self.join();
+        }
         if let Some(mount) = self.mount.take() {
             mount.umount()?;
         }
@@ -577,6 +694,10 @@ impl BackgroundSession {
 
     /// Returns an object that can be used to send notifications to the kernel
     pub fn notifier(&self) -> Notifier {
+        #[cfg(fuser_mount_impl = "libfuse3-macos")]
+        if self.fskit_session.is_some() {
+            return Notifier::new_fskit_unsupported();
+        }
         Notifier::new(self.sender.clone())
     }
 

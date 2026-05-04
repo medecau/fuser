@@ -63,6 +63,10 @@ macfuse-4-compat = []
 # Can be used like this on Linux to check macOS code compiles:
 # cargo check --target x86_64-apple-darwin --features=macos-no-mount
 macos-no-mount = []
+# Enable the macFUSE 5.1+ FSKit backend on macOS 15.4+.
+# Requires macFUSE ≥ 5.1 (brew install --cask macfuse), macOS 15.4+, and a code-signed binary.
+# Mount with MountOption::Backend(Backend::Fskit) or -o backend=fskit.
+fskit = []
 
 [[example]]
 name = "async_hello"

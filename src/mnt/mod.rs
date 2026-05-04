@@ -4,12 +4,21 @@
 
 #[cfg(fuser_mount_impl = "libfuse2")]
 mod fuse2;
-#[cfg(any(test, fuser_mount_impl = "libfuse2", fuser_mount_impl = "libfuse3"))]
+#[cfg(any(
+    test,
+    fuser_mount_impl = "libfuse2",
+    fuser_mount_impl = "libfuse3",
+    fuser_mount_impl = "libfuse3-macos"
+))]
 mod fuse2_sys;
 #[cfg(fuser_mount_impl = "libfuse3")]
 mod fuse3;
-#[cfg(fuser_mount_impl = "libfuse3")]
+#[cfg(any(fuser_mount_impl = "libfuse3", fuser_mount_impl = "libfuse3-macos"))]
 mod fuse3_sys;
+#[cfg(fuser_mount_impl = "libfuse3-macos")]
+pub(crate) mod fuse3_lowlevel_sys;
+#[cfg(fuser_mount_impl = "libfuse3-macos")]
+pub(crate) mod fuse3_macos;
 
 #[cfg(fuser_mount_impl = "pure-rust")]
 mod fuse_pure;
@@ -17,7 +26,12 @@ pub(crate) mod mount_options;
 
 use std::io;
 
-#[cfg(any(test, fuser_mount_impl = "libfuse2", fuser_mount_impl = "libfuse3"))]
+#[cfg(any(
+    test,
+    fuser_mount_impl = "libfuse2",
+    fuser_mount_impl = "libfuse3",
+    fuser_mount_impl = "libfuse3-macos"
+))]
 use fuse2_sys::fuse_args;
 use log::info;
 use log::warn;
@@ -27,7 +41,12 @@ use crate::dev_fuse::DevFuse;
 
 /// Helper function to provide options as a `fuse_args` struct
 /// (which contains an argc count and an argv pointer)
-#[cfg(any(test, fuser_mount_impl = "libfuse2", fuser_mount_impl = "libfuse3"))]
+#[cfg(any(
+    test,
+    fuser_mount_impl = "libfuse2",
+    fuser_mount_impl = "libfuse3",
+    fuser_mount_impl = "libfuse3-macos"
+))]
 fn with_fuse_args<T, F: FnOnce(&fuse_args) -> T>(
     options: &[MountOption],
     acl: SessionACL,
@@ -82,8 +101,8 @@ impl MountImpl {
             MountImpl::Fuse2(mount) => mount.umount_impl(),
             #[cfg(fuser_mount_impl = "libfuse3")]
             MountImpl::Fuse3(mount) => mount.umount_impl(),
-            // This branch is needed because Rust does not consider & empty enum non-empty.
-            #[cfg(fuser_mount_impl = "macos-no-mount")]
+            // These branches are needed because Rust does not consider an empty enum non-empty.
+            #[cfg(any(fuser_mount_impl = "macos-no-mount", fuser_mount_impl = "libfuse3-macos"))]
             _ => Ok(()),
         }
     }
@@ -132,6 +151,16 @@ impl Mount {
                     mount_impl: Some(MountImpl::Fuse3(mount)),
                     mount_point: mountpoint.to_path_buf(),
                 },
+            ))
+        }
+        #[cfg(fuser_mount_impl = "libfuse3-macos")]
+        {
+            // The FSKit path does not use Mount at all: Session::new() calls
+            // FskitSession::new() directly, which owns the fuse_session*.
+            let _ = (mountpoint, options, acl);
+            Err(io::Error::other(
+                "BUG: Mount::new() must not be called on the libfuse3-macos path; \
+                 use FskitSession::new() instead",
             ))
         }
         #[cfg(fuser_mount_impl = "macos-no-mount")]

@@ -4,6 +4,10 @@
 * Remove deprecated feature flags `abi-*`
 * Rename `mount2()` to `mount()`
 * Rename `spawn_mount2()` to `spawn_mount()`
+* Add `fskit` feature on macOS 15.4+: route filesystem operations through macFUSE 5.1+'s FSKit
+  bridge via libfuse3, allowing kext-free user-space filesystems. Select per-mount with
+  `MountOption::Backend(Backend::Fskit)` or `-o backend=fskit`. Resolves issues #273 and #306.
+* Add `MountOption::Backend(Backend)` on macOS for typed backend selection (kext / fskit).
 
 ## 0.17.0 - 2026-02-14
 

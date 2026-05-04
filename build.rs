@@ -1,7 +1,7 @@
 fn main() {
     // Register rustc cfg for switching between mount implementations.
     println!(
-        "cargo::rustc-check-cfg=cfg(fuser_mount_impl, values(\"pure-rust\", \"libfuse2\", \"libfuse3\", \"macos-no-mount\"))"
+        "cargo::rustc-check-cfg=cfg(fuser_mount_impl, values(\"pure-rust\", \"libfuse2\", \"libfuse3\", \"libfuse3-macos\", \"macos-no-mount\"))"
     );
 
     let target_os =
@@ -16,6 +16,15 @@ fn main() {
     } else if target_os == "macos" {
         if cfg!(feature = "macos-no-mount") {
             println!("cargo::rustc-cfg=fuser_mount_impl=\"macos-no-mount\"");
+        } else if cfg!(feature = "fskit") {
+            // macFUSE 5.1+ ships libfuse3 alongside libfuse2.  Probe for it and
+            // select the FSKit-capable session path.
+            pkg_config::Config::new()
+                .atleast_version("3.0.0")
+                .probe("fuse3")
+                .map_err(|e| eprintln!("{e}"))
+                .unwrap();
+            println!("cargo::rustc-cfg=fuser_mount_impl=\"libfuse3-macos\"");
         } else {
             pkg_config::Config::new()
                 .atleast_version("2.6.0")

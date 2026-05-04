@@ -29,13 +29,6 @@ pub(crate) struct fuse_file_info {
     pub(crate) fh: u64,
     // Add other fields as needed
 }
-// Struct to represent stat
-#[repr(C)]
-pub(crate) struct stat {
-    pub(crate) st_ino: u64,
-    pub(crate) st_mode: mode_t,
-    // Add other fields as needed
-}
 // Struct to represent flock
 #[repr(C)]
 pub(crate) struct flock {
@@ -45,18 +38,11 @@ pub(crate) struct flock {
     pub(crate) l_pid: c_int,
     // Add other fields as needed
 }
-// Struct to represent fuse_conn_info
-#[repr(C)]
-pub(crate) struct fuse_conn_info {
-    pub(crate) proto_major: c_uint,
-    pub(crate) proto_minor: c_uint,
-    // Add other fields as needed
-}
 // Rust binding for fuse_lowlevel_ops
 #[repr(C)]
 #[derive(Default)]
 pub(crate) struct fuse_lowlevel_ops {
-    pub(crate) init: Option<extern "C" fn(userdata: *mut c_void, conn: *mut fuse_conn_info)>,
+    pub(crate) init: Option<extern "C" fn(userdata: *mut c_void, conn: *mut c_void)>,
     pub(crate) destroy: Option<extern "C" fn(userdata: *mut c_void)>,
     pub(crate) lookup:
         Option<extern "C" fn(req: fuse_req_t, parent: fuse_ino_t, name: *const c_char)>,
@@ -67,7 +53,7 @@ pub(crate) struct fuse_lowlevel_ops {
         extern "C" fn(
             req: fuse_req_t,
             ino: fuse_ino_t,
-            attr: *mut stat,
+            attr: *mut libc::stat,
             to_set: c_int,
             fi: *mut fuse_file_info,
         ),

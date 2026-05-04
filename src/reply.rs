@@ -16,6 +16,8 @@ use std::time::SystemTime;
 
 use log::error;
 use log::warn;
+#[cfg(fuser_mount_impl = "libfuse3-macos")]
+use libc;
 
 use crate::Errno;
 use crate::FileAttr;
@@ -38,17 +40,34 @@ use crate::passthrough::BackingId;
 #[derive(Debug)]
 pub(crate) enum ReplySender {
     Channel(ChannelSender),
+    /// FSKit path: reply via libfuse3 `fuse_reply_*` functions.
+    /// The raw pointer is the `fuse_req_t` received by a callback.
+    #[cfg(fuser_mount_impl = "libfuse3-macos")]
+    LibfuseReq(*mut libc::c_void),
     #[cfg(test)]
     Assert(AssertSender),
     #[cfg(test)]
     Sync(std::sync::mpsc::SyncSender<()>),
 }
 
+// SAFETY: fuse_req_t is safe to pass between threads; libfuse3 reply functions
+// are thread-safe.  Raw pointers are !Send by default, so we assert Send explicitly.
+#[cfg(fuser_mount_impl = "libfuse3-macos")]
+unsafe impl Send for ReplySender {}
+
 impl ReplySender {
     /// Send data.
     pub(crate) fn send(&self, data: &[IoSlice<'_>]) -> std::io::Result<()> {
         match self {
             ReplySender::Channel(sender) => sender.send(data),
+            #[cfg(fuser_mount_impl = "libfuse3-macos")]
+            ReplySender::LibfuseReq(_) => {
+                // The FSKit reply path bypasses the wire-format encoder entirely;
+                // individual Reply*::ok() / ::error() methods call fuse_reply_* directly.
+                // If we end up here it's a programming error in the dispatch layer.
+                log::error!("ReplySender::send() called on LibfuseReq path — bug in dispatch");
+                Err(std::io::Error::other("LibfuseReq path must use fuse_reply_* directly"))
+            }
             #[cfg(test)]
             ReplySender::Assert(sender) => sender.send(data),
             #[cfg(test)]
@@ -63,6 +82,10 @@ impl ReplySender {
     pub(crate) fn open_backing(&self, fd: BorrowedFd<'_>) -> std::io::Result<BackingId> {
         match self {
             ReplySender::Channel(sender) => sender.open_backing(fd),
+            #[cfg(fuser_mount_impl = "libfuse3-macos")]
+            ReplySender::LibfuseReq(_) => {
+                Err(std::io::Error::other("passthrough backing is not supported on the FSKit path"))
+            }
             #[cfg(test)]
             ReplySender::Assert(_) => unreachable!(),
             #[cfg(test)]
@@ -74,6 +97,10 @@ impl ReplySender {
     pub(crate) unsafe fn wrap_backing(&self, id: u32) -> BackingId {
         match self {
             ReplySender::Channel(sender) => unsafe { sender.wrap_backing(id) },
+            #[cfg(fuser_mount_impl = "libfuse3-macos")]
+            ReplySender::LibfuseReq(_) => {
+                panic!("passthrough backing is not supported on the FSKit path")
+            }
             #[cfg(test)]
             ReplySender::Assert(_) => unreachable!(),
             #[cfg(test)]
@@ -127,6 +154,29 @@ impl Reply for ReplyRaw {
 }
 
 impl ReplyRaw {
+    /// For the FSKit path: take the `fuse_req_t` pointer out of the sender so the
+    /// caller can pass it to `fuse_reply_*`.  Returns `None` on non-FSKit paths.
+    #[cfg(fuser_mount_impl = "libfuse3-macos")]
+    pub(crate) fn take_fskit_req(&mut self) -> Option<*mut libc::c_void> {
+        match self.sender.take()? {
+            ReplySender::LibfuseReq(req) => Some(req),
+            other => {
+                self.sender = Some(other);
+                None
+            }
+        }
+    }
+
+    /// For the FSKit path: borrow the `fuse_req_t` without consuming it.
+    /// Used by `fuse_add_direntry` which does not consume the req.
+    #[cfg(fuser_mount_impl = "libfuse3-macos")]
+    pub(crate) fn peek_fskit_req(&self) -> Option<*mut libc::c_void> {
+        match self.sender.as_ref()? {
+            ReplySender::LibfuseReq(req) => Some(*req),
+            _ => None,
+        }
+    }
+
     /// Reply to a request with the given error code and data. Must be called
     /// only once (the `ok` and `error` methods ensure this by consuming `self`)
     pub(crate) fn send_ll_mut(&mut self, response: &impl Response) {
@@ -142,7 +192,14 @@ impl ReplyRaw {
     }
 
     /// Reply to a request with the given error code
-    pub(crate) fn error(self, err: ll::Errno) {
+    pub(crate) fn error(mut self, err: ll::Errno) {
+        #[cfg(fuser_mount_impl = "libfuse3-macos")]
+        if let Some(req) = self.take_fskit_req() {
+            use crate::mnt::fuse3_lowlevel_sys as ll3;
+            let errno = i32::from(err);
+            unsafe { ll3::fuse_reply_err(req, errno.abs()) };
+            return;
+        }
         self.send_ll(&ll::ResponseErrno(err));
     }
 }
@@ -154,6 +211,12 @@ impl Drop for ReplyRaw {
                 "Reply not sent for operation {}, replying with I/O error",
                 self.unique.0
             );
+            #[cfg(fuser_mount_impl = "libfuse3-macos")]
+            if let Some(req) = self.take_fskit_req() {
+                use crate::mnt::fuse3_lowlevel_sys as ll3;
+                unsafe { ll3::fuse_reply_err(req, libc::EIO) };
+                return;
+            }
             self.send_ll_mut(&ll::ResponseErrno(ll::Errno::EIO));
         }
     }
@@ -177,7 +240,13 @@ impl Reply for ReplyEmpty {
 
 impl ReplyEmpty {
     /// Reply to a request with nothing
-    pub fn ok(self) {
+    pub fn ok(mut self) {
+        #[cfg(fuser_mount_impl = "libfuse3-macos")]
+        if let Some(req) = self.reply.take_fskit_req() {
+            use crate::mnt::fuse3_lowlevel_sys as ll3;
+            unsafe { ll3::fuse_reply_err(req, 0) };
+            return;
+        }
         self.reply.send_ll(&ll::ResponseEmpty);
     }
 
@@ -205,7 +274,13 @@ impl Reply for ReplyData {
 
 impl ReplyData {
     /// Reply to a request with the given data
-    pub fn data(self, data: &[u8]) {
+    pub fn data(mut self, data: &[u8]) {
+        #[cfg(fuser_mount_impl = "libfuse3-macos")]
+        if let Some(req) = self.reply.take_fskit_req() {
+            use crate::mnt::fuse3_lowlevel_sys as ll3;
+            unsafe { ll3::fuse_reply_buf(req, data.as_ptr().cast(), data.len()) };
+            return;
+        }
         self.reply.send_ll(&ll::ResponseSlice(data));
     }
 
@@ -234,13 +309,7 @@ impl Reply for ReplyEntry {
 impl ReplyEntry {
     /// Reply to a request with the given entry
     pub fn entry(self, ttl: &Duration, attr: &FileAttr, generation: Generation) {
-        self.reply.send_ll(&ll::ResponseStruct::new_entry(
-            attr.ino,
-            generation,
-            &attr.into(),
-            *ttl,
-            *ttl,
-        ));
+        self.entry_with_ttls(ttl, ttl, attr, generation);
     }
 
     /// Reply to a request with the given entry.
@@ -255,12 +324,19 @@ impl ReplyEntry {
     ///   Controls how long the kernel will cache the existence of this
     ///   path without issuing a new `LOOKUP` request.
     pub fn entry_with_ttls(
-        self,
+        mut self,
         attr_ttl: &Duration,
         entry_ttl: &Duration,
         attr: &FileAttr,
         generation: Generation,
     ) {
+        #[cfg(fuser_mount_impl = "libfuse3-macos")]
+        if let Some(req) = self.reply.take_fskit_req() {
+            use crate::mnt::fuse3_lowlevel_sys as ll3;
+            let param = ll3::entry_param(attr, generation, *attr_ttl, *entry_ttl);
+            unsafe { ll3::fuse_reply_entry(req, &param) };
+            return;
+        }
         self.reply.send_ll(&ll::ResponseStruct::new_entry(
             attr.ino,
             generation,
@@ -294,7 +370,14 @@ impl Reply for ReplyAttr {
 
 impl ReplyAttr {
     /// Reply to a request with the given attribute
-    pub fn attr(self, ttl: &Duration, attr: &FileAttr) {
+    pub fn attr(mut self, ttl: &Duration, attr: &FileAttr) {
+        #[cfg(fuser_mount_impl = "libfuse3-macos")]
+        if let Some(req) = self.reply.take_fskit_req() {
+            use crate::mnt::fuse3_lowlevel_sys as ll3;
+            let st = ll3::stat_from_attr(attr);
+            unsafe { ll3::fuse_reply_attr(req, &st, ttl.as_secs_f64()) };
+            return;
+        }
         self.reply
             .send_ll(&ll::ResponseStruct::new_attr(ttl, &attr.into()));
     }
@@ -358,8 +441,17 @@ impl ReplyOpen {
     /// # Panics
     /// When attempting to use kernel passthrough.
     /// Use [`opened_passthrough()`](Self::opened_passthrough) instead.
-    pub fn opened(self, fh: ll::FileHandle, flags: FopenFlags) {
+    pub fn opened(mut self, fh: ll::FileHandle, flags: FopenFlags) {
         assert!(!flags.contains(FopenFlags::FOPEN_PASSTHROUGH));
+        #[cfg(fuser_mount_impl = "libfuse3-macos")]
+        if let Some(req) = self.reply.take_fskit_req() {
+            use crate::mnt::fuse3_lowlevel_sys::{self as ll3, fuse_file_info};
+            // SAFETY: zeroed fuse_file_info is valid; we only set the fh field.
+            let mut fi: fuse_file_info = unsafe { std::mem::zeroed() };
+            fi.fh = fh.into();
+            unsafe { ll3::fuse_reply_open(req, &fi) };
+            return;
+        }
         self.reply
             .send_ll(&ll::ResponseStruct::new_open(fh, flags, 0));
     }
@@ -458,7 +550,7 @@ impl ReplyStatfs {
     /// Reply to a statfs request with filesystem information
     #[allow(clippy::too_many_arguments)]
     pub fn statfs(
-        self,
+        mut self,
         blocks: u64,
         bfree: u64,
         bavail: u64,
@@ -468,6 +560,13 @@ impl ReplyStatfs {
         namelen: u32,
         frsize: u32,
     ) {
+        #[cfg(fuser_mount_impl = "libfuse3-macos")]
+        if let Some(req) = self.reply.take_fskit_req() {
+            use crate::mnt::fuse3_lowlevel_sys as ll3;
+            let st = ll3::statvfs(blocks, bfree, bavail, files, ffree, bsize, namelen, frsize);
+            unsafe { ll3::fuse_reply_statfs(req, &st) };
+            return;
+        }
         self.reply.send_ll(&ll::ResponseStruct::new_statfs(
             blocks, bfree, bavail, files, ffree, bsize, namelen, frsize,
         ));
@@ -696,6 +795,12 @@ impl ReplyPoll {
 pub struct ReplyDirectory {
     reply: ReplyRaw,
     data: DirEntList,
+    /// FSKit path: raw byte buffer built via `fuse_add_direntry`.
+    #[cfg(fuser_mount_impl = "libfuse3-macos")]
+    fskit_buf: Vec<u8>,
+    /// FSKit path: maximum buffer size (from the readdir `size` parameter).
+    #[cfg(fuser_mount_impl = "libfuse3-macos")]
+    max_size: usize,
 }
 
 impl ReplyDirectory {
@@ -704,6 +809,10 @@ impl ReplyDirectory {
         ReplyDirectory {
             reply: Reply::new(unique, sender),
             data: DirEntList::new(size),
+            #[cfg(fuser_mount_impl = "libfuse3-macos")]
+            fskit_buf: Vec::new(),
+            #[cfg(fuser_mount_impl = "libfuse3-macos")]
+            max_size: size,
         }
     }
 
@@ -719,12 +828,63 @@ impl ReplyDirectory {
         name: T,
     ) -> bool {
         let name = name.as_ref();
+        #[cfg(fuser_mount_impl = "libfuse3-macos")]
+        if let Some(req) = self.reply.peek_fskit_req() {
+            use crate::ll::reply::mode_from_kind_and_perm;
+            use crate::mnt::fuse3_lowlevel_sys as ll3;
+            use std::ffi::CString;
+
+            let name_c = match CString::new(name.as_encoded_bytes()) {
+                Ok(s) => s,
+                Err(_) => return true, // treat NUL-in-name as "buffer full" to skip
+            };
+            // Build a temporary stat for fuse_add_direntry.
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            st.st_ino = ino.into();
+            st.st_mode = mode_from_kind_and_perm(kind, 0o755) as libc::mode_t;
+
+            // Probe the entry size first (bufsize=0 returns needed size).
+            let needed = unsafe {
+                ll3::fuse_add_direntry(
+                    req,
+                    std::ptr::null_mut(),
+                    0,
+                    name_c.as_ptr(),
+                    &st,
+                    offset as libc::off_t,
+                )
+            };
+            if self.fskit_buf.len() + needed > self.max_size {
+                return true; // buffer full
+            }
+            let old_len = self.fskit_buf.len();
+            self.fskit_buf.resize(old_len + needed, 0u8);
+            unsafe {
+                ll3::fuse_add_direntry(
+                    req,
+                    self.fskit_buf[old_len..].as_mut_ptr().cast(),
+                    needed,
+                    name_c.as_ptr(),
+                    &st,
+                    offset as libc::off_t,
+                )
+            };
+            return false;
+        }
         self.data
             .push(&DirEntry::new(ino, DirEntOffset(offset), kind, name))
     }
 
     /// Reply to a request with the filled directory buffer
-    pub fn ok(self) {
+    pub fn ok(mut self) {
+        #[cfg(fuser_mount_impl = "libfuse3-macos")]
+        if let Some(req) = self.reply.take_fskit_req() {
+            use crate::mnt::fuse3_lowlevel_sys as ll3;
+            unsafe {
+                ll3::fuse_reply_buf(req, self.fskit_buf.as_ptr().cast(), self.fskit_buf.len())
+            };
+            return;
+        }
         let response: ll::ResponseData = self.data.into();
         self.reply.send_ll(&response);
     }

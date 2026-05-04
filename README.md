@@ -61,15 +61,17 @@ sudo apt-get install libfuse-dev pkg-config
 sudo yum install fuse-devel pkgconfig
 ```
 
-### macOS (untested)
+### macOS — kext backend (default)
 
-Install [FUSE for macOS], which can be obtained from their website or installed using the Homebrew or Nix package managers. macOS version 10.9 or later is required. If you are using a Mac with Apple Silicon, you must also [enable support for third party kernel extensions][enable kext].
-
+Install [FUSE for macOS] (macFUSE), which can be obtained from their website or installed using
+the Homebrew or Nix package managers. macOS version 10.9 or later is required. If you are using a
+Mac with Apple Silicon, you must also [enable support for third party kernel extensions][enable kext].
 
 #### To install using Homebrew
 
 ```sh
-brew install macfuse pkgconf
+brew install --cask macfuse   # installs macFUSE 5.x (includes FSKit bridge)
+brew install pkgconf
 ```
 
 #### To install using Nix
@@ -83,6 +85,58 @@ When using `nix` it is required that you specify `PKG_CONFIG_PATH` environment v
 ``` sh
 export PKG_CONFIG_PATH=${HOME}/.nix-profile/lib/pkgconfig
 ```
+
+### macOS — FSKit backend (kext-free, macOS 15.4+)
+
+macFUSE 5.1+ ships an [FSKit] bridge inside `libfuse3` that lets user-space filesystems run
+without loading the kernel extension. This avoids the Apple Silicon security-policy requirement to
+lower System Integrity Protection for third-party kexts.
+
+**Requirements:**
+- macOS 15.4+ (Sequoia) for local volumes; macOS 26+ for non-local/network volumes
+- macFUSE ≥ 5.1 (`brew install --cask macfuse` — same cask, updated package)
+- Xcode 16.0+ (for the FSKit SDK, used at compile time by macFUSE)
+- A **code-signed** binary. For distribution, the binary must be notarised.
+- After first run: *System Settings → General → Login Items & Extensions → File System Extensions* → enable your extension.
+
+**Known limitations of the FSKit bridge (per macFUSE wiki):**
+- Mount points must be under `/Volumes`.
+- Files can only be opened read-write (no read-only or write-only open modes).
+- The FUSE notification API (`Notifier::*`) is unavailable — all methods return `io::ErrorKind::Unsupported`.
+- `fuse_context_t` is inaccessible inside callbacks.
+- Most traditional kernel mount options are ignored.
+- I/O performance is lower than the kext backend.
+
+**Build:**
+
+```sh
+cargo build --features=fskit
+```
+
+**Mount with FSKit backend:**
+
+```rust
+use fuser::{Backend, Config, MountOption};
+
+let config = Config {
+    mount_options: vec![MountOption::Backend(Backend::Fskit)],
+    ..Config::default()
+};
+fuser::mount2(my_fs, "/Volumes/MyFS", &config)?;
+```
+
+Or using the string form (works without the `fskit` feature for experimentation):
+
+```rust
+use fuser::{Config, MountOption};
+
+let config = Config {
+    mount_options: vec![MountOption::CUSTOM("backend=fskit".into())],
+    ..Config::default()
+};
+```
+
+[FSKit]: https://developer.apple.com/documentation/fskit/
 
 ### FreeBSD
 

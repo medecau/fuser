@@ -48,13 +48,32 @@ impl std::fmt::Debug for PollNotifier {
     }
 }
 
-/// A handle by which the application can send notifications to the server
+// Internal transport for Notifier: either a real channel or a stub that always errors.
 #[derive(Debug, Clone)]
-pub struct Notifier(ChannelSender);
+enum NotifierInner {
+    Channel(ChannelSender),
+    /// FSKit bridge does not support the FUSE notify API.
+    #[cfg(fuser_mount_impl = "libfuse3-macos")]
+    FskitUnsupported,
+}
+
+/// A handle by which the application can send notifications to the kernel.
+///
+/// On the FSKit backend (`--features=fskit`), all notification methods return
+/// [`io::ErrorKind::Unsupported`] because macFUSE's FSKit bridge does not expose
+/// the FUSE notify channel.  Use the kext backend if you need notifications.
+#[derive(Debug, Clone)]
+pub struct Notifier(NotifierInner);
 
 impl Notifier {
     pub(crate) fn new(cs: ChannelSender) -> Self {
-        Self(cs)
+        Self(NotifierInner::Channel(cs))
+    }
+
+    /// Construct a `Notifier` that always returns `Unsupported` (FSKit path).
+    #[cfg(fuser_mount_impl = "libfuse3-macos")]
+    pub(crate) fn new_fskit_unsupported() -> Self {
+        Self(NotifierInner::FskitUnsupported)
     }
 
     /// Notify poll clients of I/O readiness
@@ -116,9 +135,21 @@ impl Notifier {
     }
 
     fn send(&self, code: notify_code, notification: &Notification<'_>) -> io::Result<()> {
-        notification
-            .with_iovec(code, |iov| self.0.send(iov))
-            .map_err(Self::too_big_err)?
+        match &self.0 {
+            NotifierInner::Channel(cs) => {
+                notification
+                    .with_iovec(code, |iov| cs.send(iov))
+                    .map_err(Self::too_big_err)?
+            }
+            #[cfg(fuser_mount_impl = "libfuse3-macos")]
+            NotifierInner::FskitUnsupported => {
+                Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "FUSE notify API is unavailable on the FSKit (libfuse3-macos) backend; \
+                     use the kext backend (default, without --features=fskit) for notifications",
+                ))
+            }
+        }
     }
 
     /// Create an error for indicating when a notification message

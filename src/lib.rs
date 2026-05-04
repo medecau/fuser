@@ -49,6 +49,8 @@ pub use crate::ll::request::LockOwner;
 pub use crate::ll::request::Version;
 pub use crate::mnt::mount_options::Config;
 pub use crate::mnt::mount_options::MountOption;
+#[cfg(target_os = "macos")]
+pub use crate::mnt::mount_options::Backend;
 pub use crate::notify::Notifier;
 pub use crate::notify::PollHandle;
 pub use crate::notify::PollNotifier;
@@ -87,6 +89,9 @@ mod dev_fuse;
 /// Experimental APIs
 #[cfg(feature = "experimental")]
 pub mod experimental;
+/// FSKit session backend — macFUSE 5.1+, macOS 15.4+ (compile with `--features=fskit`).
+#[cfg(fuser_mount_impl = "libfuse3-macos")]
+mod fskit;
 mod forget_one;
 mod ll;
 mod mnt;
